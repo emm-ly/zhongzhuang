@@ -1,0 +1,32 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug robot (OpenOCD / CMSIS-DAP)",
+      "type": "cortex-debug",
+      "request": "launch",
+      "servertype": "openocd",
+      "cwd": "${workspaceFolder}",
+      "executable": "${workspaceFolder}/build/robot.elf",
+      "device": "STM32H723VG",
+      "configFiles": [
+        "interface/cmsis-dap.cfg",
+        "target/stm32h7x.cfg"
+      ],
+      "runToEntryPoint": "main",
+      "svdFile": "${workspaceFolder}/STM32H723.svd"
+    },
+    {
+      "name": "Debug robot (J-Link)",
+      "type": "cortex-debug",
+      "request": "launch",
+      "servertype": "jlink",
+      "cwd": "${workspaceFolder}",
+      "executable": "${workspaceFolder}/build/robot.elf",
+      "device": "STM32H723VG",
+      "interface": "swd",
+      "runToEntryPoint": "main",
+      "svdFile": "${workspaceFolder}/STM32H723.svd"
+    }
+  ]
+}

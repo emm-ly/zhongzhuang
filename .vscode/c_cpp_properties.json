@@ -1,0 +1,26 @@
+{
+  "configurations": [
+    {
+      "name": "ARM-GCC-STM32H723",
+      "includePath": [
+        "${workspaceFolder}/**"
+      ],
+      "defines": [
+        "USE_HAL_DRIVER",
+        "STM32H723xx",
+        "ARM_MATH_CM7"
+      ],
+      "compilerPath": "C:/msys64/mingw64/bin/arm-none-eabi-gcc.exe",
+      "cStandard": "c11",
+      "cppStandard": "c++17",
+      "intelliSenseMode": "gcc-arm",
+      "browse": {
+        "path": [
+          "${workspaceFolder}"
+        ],
+        "limitSymbolsToIncludedHeaders": false
+      }
+    }
+  ],
+  "version": 4
+}

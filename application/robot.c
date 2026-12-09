@@ -4,7 +4,7 @@
 #include "robot_task.h"
 #include "chassis.h"
 
-/* 当前只做一路舵向：4310 + MIT 纯力矩，遥控器解析也在 chassis.c 里。
+/* 四舵轮底盘：四个 3508 驱动、四个 4310 舵向，CAN3 接功率遥测。
  * 上电前请确认 robot_def.h 里的 CAN ID / MST ID / 方向 / 零点 / PID。 */
 #ifndef ROBOT_DEF_PARAM_WARNING
 #define ROBOT_DEF_PARAM_WARNING
@@ -16,7 +16,7 @@
  *
  * 调用顺序：
  *   1. BSPInit()      DWT + RTT；
- *   2. ChassisInit()  遥控器、DM4310 舵向和串级 PID；
+ *   2. ChassisInit()  遥控器、驱动和舵向电机、功率管理；
  *   3. OSTaskInit()   创建任务，并在最后创建 DM 电机控制任务。
  *
  * @note 必须在 osKernelStart() 之前调用；内部关闭中断，不能使用 HAL_Delay。
@@ -27,7 +27,7 @@ void RobotInit(void)
     __disable_irq();
 
     BSPInit();     /* DWT + RTT */
-    ChassisInit(); /* 遥控器 + DM4310 舵向 + PID */
+    ChassisInit(); /* 遥控器、驱动 PI、舵向 PID、功率计 */
 
     OSTaskInit();  /* 创建 FreeRTOS 任务，并创建 DM 电机控制任务 */
 

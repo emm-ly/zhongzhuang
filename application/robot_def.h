@@ -1,28 +1,33 @@
 /**
  * @file robot_def.h
- * @brief 单路舵向（DM-J4310，MIT 纯力矩）参数定义
- *
- * 当前只做一路舵轮：
- *   DM4310 舵向，MIT 模式，p_des=v_des=Kp=Kd=0，只发 t_ff。
- *   遥控器解析、目标角、串级 PID 全部放在 chassis.c 里。
- *
- * 坐标/单位：
- *   - 角度 rad，速度 rad/s，力矩 Nm；
- *   - 轮系 0 角度 = 轮子朝车头正前方；
- *   - 正角度 = 逆时针（从车顶看）。
+ * @brief DMC02 四舵轮底盘的 CAN 接线、舵向量程与 PID 参数。
+ * 角度 rad，速度 rad/s，力矩 N·m。轮子朝车头为零，从车顶看逆时针为正。
  */
 #ifndef ROBOT_DEF_H
 #define ROBOT_DEF_H
 
 #include <stdint.h>
 
-/* ========================================================================== */
-/*                             DM-J4310 舵向配置                              */
-/* ========================================================================== */
-/* 达妙调试助手里：CAN ID = ESC_ID（接收 ID），MST ID = 反馈 ID。
- * 当前只接一路，默认 1 号电机，反馈 0x11。 */
-#define STEER_DM_CAN_ID         1
-#define STEER_DM_MST_ID         0x11
+/* 正式底盘接线。轮位索引 0..3 依次为左前、右前、右后、左后。 */
+#define CHASSIS_DRIVE_CAN       (&hcan1)    /* M3508 / C620 */
+#define CHASSIS_STEER_CAN       (&hcan2)    /* DM4310 */
+#define CHASSIS_METER_CAN       (&hcan3)    /* ICI 800 W 超电板 */
+
+/* C620 编号 1..4，全部使用 0x200 组控，反馈 ID = 0x200 + 编号。 */
+#define DRIVE_C620_FIRST_ID     1u
+/* DM 调试助手内设置 ESC_ID = 0x01..0x04、MST_ID = 0x11..0x14。 */
+#define STEER_DM_CAN_ID         0x01u
+#define STEER_DM_MST_ID         0x11u
+#define SUPERCAP_STATUS_ID      0x2C7u
+#define SUPERCAP_MOTOR_POWER_ID 0x2C9u
+
+/* C620 speed PI: error in rotor deg/s, dt in seconds, output in raw current counts. */
+#define DRIVE_SPEED_KP             1.2f
+#define DRIVE_SPEED_KI             0.2f
+#define DRIVE_SPEED_DEADBAND       5.0f
+#define DRIVE_INTEGRAL_LIMIT_RAW   3000.0f
+#define DRIVE_CURRENT_LIMIT_RAW    8800
+#define DRIVE_RX_TIMEOUT_MS        10u
 
 /* 与电机寄存器 PMAX/VMAX/TMAX 一致（DM-J4310P-2EC：±12.5 / ±30 / ±10）。 */
 #define STEER_P_MAX_RAD         12.5f

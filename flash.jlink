@@ -1,0 +1,6 @@
+r
+h
+loadfile build/robot.hex
+r
+g
+exit

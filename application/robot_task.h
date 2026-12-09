@@ -8,6 +8,7 @@
 
 #include "robot.h"
 #include "motor_task.h"
+#include "chassis_power.h"
 #include "daemon.h"
 #include "dmmotor.h"
 #include "bsp_log.h"
@@ -25,8 +26,8 @@ void StartDAEMONTASK(void const *argument);
 /**
  * @brief 创建 FreeRTOS 任务，并创建 DM 电机控制任务。
  *
- * 当前只有一路 DM4310，CAN 负载很低：
- *   - Motor Task 1kHz：给以后 3508 预留，目前没有注册 DJI 电机
+ * 四个驱动轮和四个舵向共用底盘命令：
+ *   - Motor Task 1kHz：3508 速度 PI、支路限功率、CAN1 组控
  *   - Robot Task 500Hz：遥控器解析 + 舵向串级 PID（全部在 chassis.c）
  *   - Daemon Task 100Hz：掉线检测 + FDCAN bus-off 恢复
  *   - DM Task 500Hz：DM_MOTOR_TASK_DELAY_MS = 2ms，发送 MIT 帧
@@ -49,8 +50,7 @@ void OSTaskInit(void)
 /**
  * @brief 电机控制任务，1kHz。
  * @param argument 未使用
- * @note 当前没有注册 DJI 电机，主要给以后 3508 轮向预留；
- *       每拍调用 MotorControlTask()，内部完成 DJI 电机速度/电流环。
+ * @note 锁存同一拍的四轮给定，在 CAN 打包前统一计算功率。
  */
 __attribute__((noreturn)) void StartMOTORTASK(void const *argument)
 {
@@ -59,6 +59,7 @@ __attribute__((noreturn)) void StartMOTORTASK(void const *argument)
     for (;;)
     {
         float start = DWT_GetTimeline_ms();
+        ChassisPowerPrepare();
         MotorControlTask();
         float dt = DWT_GetTimeline_ms() - start;
         if (dt > 2.0f)

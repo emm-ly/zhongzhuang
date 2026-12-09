@@ -121,11 +121,10 @@ static void DMMotorWriteReg(DMMotorInstance *motor, uint8_t reg, float value)
  *   D[3]   = RID (寄存器地址)
  *
  * 响应帧: CAN ID = MST_ID
- *   D[0] = ID|ERR<<4  D[1]=CANID_H  D[2]=0x33  D[3]=RID
+ *   D[0]=CANID_L  D[1]=CANID_H  D[2]=0x33  D[3]=RID
  *   D[4:7] = 数据 (float或uint32, 小端)
  *
- * 注意: 响应帧格式与常规反馈帧不同, 当前DMMotorDecode不会处理它
- *       这里只发请求, 响应需要单独处理或通过上位机观察
+ * DMMotorDecode 将对应 RID 的回复交给正在等待的读请求。
  */
 static void DMMotorReadReg(DMMotorInstance *motor, uint8_t reg)
 {
@@ -257,19 +256,19 @@ static void DMMotorDecode(CANInstance *motor_can)
     uint8_t *rxbuff = motor_can->rx_buff;
     DMMotorInstance *motor = (DMMotorInstance *)motor_can->id;
 
-    // 寄存器响应帧拦截 (D[2]=0x33读/0x55写/0xAA存, 与反馈帧格式不同)
-    // 写/存响应没有 pending 标记，如果按反馈解析会把 position 写成垃圾值；
-    // 因此只要命令字匹配就一律丢弃。正常反馈 D[2] 是 POS 低字节，偶尔
-    // 恰好等于这三个值的帧会被丢掉一帧(不影响 200Hz 的位置环和 daemon)。
-    if (rxbuff[2] == 0x33 || rxbuff[2] == 0x55 || rxbuff[2] == 0xAA)
-    {
-        if (motor->reg_pending)
-        {
-            memcpy(&motor->reg_value.u32, &rxbuff[4], 4); // D[4:7] = 数据
+    /* Register replies echo the ESC address. A normal MIT packet can have
+     * 0x33, 0x55 or 0xAA as its position low byte even at a fixed angle. */
+    if (motor_can->rx_len != 8u) return;
+    uint16_t address = (uint16_t)rxbuff[0] | ((uint16_t)rxbuff[1] << 8);
+    if (address == motor_can->tx_id &&
+        (rxbuff[2] == 0x33u || rxbuff[2] == 0x55u || rxbuff[2] == 0xAAu)) {
+        if (rxbuff[2] == 0x33u && motor->reg_pending && rxbuff[3] == motor->reg_addr) {
+            memcpy(&motor->reg_value.u32, &rxbuff[4], 4);
             motor->reg_pending = 0;
         }
-        return; // 不更新 measure, 避免污染电机状态
+        return;
     }
+    if ((rxbuff[0] & 0x0Fu) != (motor_can->tx_id & 0x0Fu)) return;
 
     uint16_t tmp;
     DM_Motor_Measure_s *measure = &(motor->measure);
@@ -400,7 +399,6 @@ void DMMotorSetRef(DMMotorInstance *motor, float ref)
  */
 void DMMotorSetTorque(DMMotorInstance *motor, float torque)
 {
-    DMMotorSetMode(DM_CMD_MOTOR_MODE, motor); // 0xFC
     motor->torque_ref = torque;
     motor->torque_cmd_ms = DWT_GetTimeline_ms();
     motor->control_mode = DM_CONTROL_TORQUE;
@@ -507,6 +505,7 @@ void DMMotorTask(void const *argument)
     Motor_Control_Setting_s *setting = &motor->motor_settings;
     uint8_t tx_ret;
     uint8_t position_locked = 0;
+    uint32_t last_enable_ms = 0;
 
     /* 旧代码用 native_mode=0 表示 MIT，这里统一成手册的 1~4，
      * 这样上电可以先读回/切换到目标模式，避免电机残留 POSVEL 模式时
@@ -585,6 +584,13 @@ void DMMotorTask(void const *argument)
     while (1)
     {
         dm_diag_task_loop++;
+        /* Only this task owns the CAN TX buffer. Retry enable on a disabled MIT motor. */
+        uint32_t now_ms = HAL_GetTick();
+        if (motor->native_mode == DM_NATIVE_MODE_MIT && motor->stop_flag != MOTOR_STOP &&
+            motor->measure.state == 0u && now_ms - last_enable_ms >= 100u) {
+            last_enable_ms = now_ms;
+            DMMotorSetMode(DM_CMD_MOTOR_MODE, motor);
+        }
 
         // 检查是否有电机反馈
         if (motor->motor_daemon->temp_count > 0)

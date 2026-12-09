@@ -30,7 +30,7 @@ OPT = -Og
 #######################################
 # Build path
 BUILD_DIR = build
-JFLASH   ?= C:/SEGGER/JLink_V930/JFlash.exe
+JFLASH   ?= JFlash.exe
 
 ######################################
 # source
@@ -141,6 +141,8 @@ modules/daemon/daemon.c \
 modules/buffer/buffer.c \
 modules/alarm/buzzer.c \
 modules/power_meter/power_meter.c\
+application/chassis/power_model.c \
+application/chassis/chassis_power.c \
 application/chassis/chassis.c \
 application/robot.c \
 Core/Src/i2c.c
@@ -324,7 +326,7 @@ $(BUILD_DIR)/%.bin: $(BUILD_DIR)/%.elf | $(BUILD_DIR)
 	$(BIN) $< $@	
 	
 $(BUILD_DIR):
-	mkdir -p $@
+	mkdir $@
 
 #######################################
 # clean up
@@ -338,6 +340,6 @@ clean:
 -include $(wildcard $(BUILD_DIR)/*.d)
 download_dap:
 	openocd -f openocd_dap.cfg -c init -c halt -c "flash write_image erase $(BUILD_DIR)/$(TARGET).bin 0x08000000" -c reset -c shutdown
-download_jlink:
+download_jflash:
 	"$(JFLASH)" -openprj "stm32.jflash" -open'$(BUILD_DIR)/$(TARGET).hex',0x8000000 -auto -startapp -exit
 # *** EOF ***

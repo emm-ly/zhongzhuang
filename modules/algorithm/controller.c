@@ -141,6 +141,48 @@ void PIDInit(PIDInstance *pid, PID_Init_Config_s *config)
     DWT_GetDeltaT(&pid->DWT_CNT);
 }
 
+/* Opt-in PI for actuators that need steady holding current inside the deadband. */
+static float calculate_conditional_pi(PIDInstance *pid, float measure, float ref)
+{
+    float dt = DWT_GetDeltaT(&pid->DWT_CNT);
+    pid->dt = pid->pi_started ? dt : 0.0f;
+    pid->Measure = measure;
+    pid->Ref = ref;
+    pid->Err = ref - measure;
+    float error = fabsf(pid->Err) > pid->DeadBand ? pid->Err : 0.0f;
+    pid->Pout = pid->Kp * error;
+    pid->Iout = fminf(pid->IntegralLimit, fmaxf(-pid->IntegralLimit, pid->Iout));
+    pid->ITerm = 0.0f;
+    if (error != 0.0f && pid->dt > 0.0f && isfinite(pid->dt)) {
+        float delta = 0.5f * pid->Ki * (error + pid->Last_Err) * pid->dt;
+        float candidate_i = fminf(pid->IntegralLimit,
+                                  fmaxf(-pid->IntegralLimit, pid->Iout + delta));
+        float candidate_out = pid->Pout + candidate_i;
+        float increment = candidate_i - pid->Iout;
+        /* Reject only increments driving the candidate farther into saturation. */
+        if (!((candidate_out > pid->MaxOut && increment > 0.0f) ||
+              (candidate_out < pid->MaxOut_ && increment < 0.0f))) {
+            pid->ITerm = increment;
+            pid->Iout = candidate_i;
+        }
+    }
+    pid->Output = fminf(pid->MaxOut, fmaxf(pid->MaxOut_, pid->Pout + pid->Iout));
+    pid->Last_Err = error;
+    pid->Last_Measure = measure;
+    pid->Last_Output = pid->Output;
+    pid->Last_ITerm = pid->ITerm;
+    pid->pi_started = 1;
+    return pid->Output;
+}
+
+void PIDResetPI(PIDInstance *pid)
+{
+    /* The configuration prefix is the same one used in PIDInit. Keep live gains. */
+    PID_Init_Config_s config;
+    memcpy(&config, pid, sizeof(config));
+    PIDInit(pid, &config);
+}
+
 /**
  * @brief          PID计算
  * @param[in]      PID结构体
@@ -148,8 +190,10 @@ void PIDInit(PIDInstance *pid, PID_Init_Config_s *config)
  * @param[in]      期望值
  * @retval         返回空
  */
+
 float PIDCalculate(PIDInstance *pid, float measure, float ref)
 {
+    if (pid->Improve == PID_ConditionalPI) return calculate_conditional_pi(pid, measure, ref);
     // 堵转检测
     if (pid->Improve & PID_ErrorHandle && !pid->ERRORHandler.ERRORType)
         f_PID_ErrorHandle(pid);

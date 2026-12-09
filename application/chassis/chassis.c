@@ -1,20 +1,21 @@
 /**
  * @file chassis.c
- * @brief 45° 四舵轮解算 + 单路 LF 舵向：DM-J4310 + MIT 纯力矩 + 串级 PID
+ * @brief 45° 四舵轮解算，四路舵向：DM-J4310 + MIT 纯力矩 + 串级 PID
  *
  * 所有控制都放在这个文件里，不走发布/订阅：
  *   摇杆 -> 45° 逆解 -> 目标角度/轮速
- *        -> 角度环 -> 目标速度(rad/s) -> 速度环 -> t_ff(Nm) -> DMMotorSetTorque()
+ *        -> 角度环 -> 目标速度(rad/s) -> 速度环 -> t_ff(Nm) -> ChassisPowerCommand()
  *
  * MIT 帧固定 p_des=0、v_des=0、Kp=0、Kd=0，只把 t_ff 发出去。
  * 所以电机本身不做位置/速度闭环，全部由这里的串级 PID 完成。
  *
  * 安全：
  *   - 遥控器离线 / 左拨杆上急停 / 电机离线 -> 力矩 0
- *   - 目标角度软限位 ±STEER_TARGET_LIMIT_RAD
  *   - 力矩限幅 ±STEER_TORQUE_LIMIT_NM
  */
 #include "chassis.h"
+#include "chassis_power.h"
+#include "power_config.h"
 #include "robot_def.h"
 
 #include "bsp_can.h"
@@ -45,15 +46,13 @@
 #define SWERVE_CMD_ENTER        0.18f       //119后进行解算
 #define SWERVE_CMD_EXIT         0.12f       //出死区后的摇杆噪声
 // 3508转速
-#define vmax 1.0f // m/s     R=0.0769    减速比=20.3175
-#define SWERVE_DRIVE_SCALE     vmax / 0.0769f * RAD_2_DEGREE * 20.3175f
-#define SWERVE_DRIVE_MAX       (SWERVE_DRIVE_SCALE * 1.414f)    // 极限速度
+#define SWERVE_MAX_SPEED_M_S   1.0f
+
 // 前馈……
 #define STEER_SPEED_FF_KV  0.58f   // 根据你的实测值填入（如果刚才除以了，就填算出来的那个值）
 #define STEER_SPEED_FF_KA  0.0f    // 先设为0，不加加速度前馈
 
 static DMMotorInstance *steer_motor[4];
-static DJIMotorInstance *motor_lf, *motor_rf, *motor_lb, *motor_rb;
 static RC_ctrl_t *rc_data;
 
 static PIDInstance angle_pid[4]; /* 角度环：rad -> rad/s */
@@ -76,6 +75,7 @@ static float target_wheel_speed[4];  /* M3508 speed_aps 给定，单位：度/�
  */
 static void ResetPID(PIDInstance *pid)
 {
+    pid->DWT_CNT = DWT->CYCCNT;
     pid->Iout = 0.0f;
     pid->ITerm = 0.0f;
     pid->Last_Err = 0.0f;
@@ -86,37 +86,13 @@ static void ResetPID(PIDInstance *pid)
 }
 
 /**
- * @brief 判断舵向 DM4310 是否可用。
- * @return 1=至少收到过一帧反馈且 daemon 在线；0=不可用
- * @note daemon 上电初值 temp_count=reload_count，会“假在线”约 100ms，
- *       因此额外检查 reload_cnt > 0，确认真的收到过反馈。
- */
-static uint8_t SteerOnline(uint8_t i)
-{
-    if (steer_motor[i] == NULL)
-        return 0;
-    if (steer_motor[i]->motor_daemon->reload_cnt == 0)
-        return 0;
-    return DaemonIsOnline(steer_motor[i]->motor_daemon);
-}
-// 全部舵向电机在线
-static uint8_t AllSteerOnline(void)
-{
-    for (int i=0;i<4;i++)
-    {
-        if(SteerOnline(i) != 1) return 0;
-    }
-    return 1;
-}
-
-/**
  * @brief 把电机绝对位置换算成轮子电机绝对角度。
  */
 static float WheelAngle(uint8_t i)
 {
     if (steer_motor[i] == NULL)
         return 0.0f;
-    return (float)steer_dir[i] * (steer_motor[i]->measure.continuous_position - steer_zero[i]);
+    return (float)steer_dir[i] * (steer_motor[i]->measure.continuous_position - steer_zero[i]) / POWER_STEER_GEAR_RATIO;
 }
 
 /**
@@ -125,7 +101,7 @@ static float WheelAngle(uint8_t i)
  *
  * 拨杆定义：
  *   - 左拨杆 上：急停；
- *   - 右摇杆左右：原始值直接累加到 target_wheel_rad。
+ *   - 左摇杆平移，右拨杆上档自转。
  */
 static uint8_t ReadRemoteCommand(void)
 {
@@ -142,14 +118,14 @@ static uint8_t ReadRemoteCommand(void)
     remote_was_online = 1;
 
     /* 左上 = 急停。 */
-    if (switch_is_up(rc_data[TEMP].rc.switch_left))
+    if (!switch_is_down(rc_data[TEMP].rc.switch_left) && !switch_is_mid(rc_data[TEMP].rc.switch_left))
         return 0;
 
     return 1;
 }
 
 /**
- * @brief 初始化单路舵向：遥控器、DM4310（MIT 纯力矩）、串级 PID。
+ * @brief 初始化遥控器、四个 DM4310 舵向和四个 M3508 驱动。
  *
  * 初始化内容：
  *   1. RemoteControlInit：UART5 / DBUS；
@@ -194,11 +170,10 @@ void ChassisInit(void)
         };
         
     // 舵向电机初始化
-    for (int i = 0; i < 4; i++)
-    {
+    for (unsigned i = 0; i < SWERVE_WHEEL_NUM; ++i) {
         Motor_Init_Config_s cfg = {
             .can_init_config = {
-                .can_handle = (i < 2) ? &hcan1 : &hcan2,   /* 2/2 分总线 */
+                .can_handle = CHASSIS_STEER_CAN,
                 .tx_id = STEER_DM_CAN_ID + i,
                 .rx_id = STEER_DM_MST_ID + i,
             },
@@ -219,97 +194,38 @@ void ChassisInit(void)
         target_wheel_rad[i] = WheelAngle(i);
     }
     control_started = 0;
-    // 轮向电机
-    //m3508电机
-    Motor_Init_Config_s chassis_motor_config = {
-        .can_init_config.can_handle = &hcan1,
+    Motor_Init_Config_s drive_cfg = {
+        .can_init_config.can_handle = CHASSIS_DRIVE_CAN,
 
         .controller_param_init_config = {
             .speed_PID = {
-                .Kp = 6, // 4.5
-                .Ki = 0,  // 0
-                .Kd = 0.02,  // 0.005
-                .IntegralLimit = 3000,
-                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .DeadBand = 5,
-                .MaxOut = 18000,
-                .MaxOut_ = -18000,
-            },
-            .current_PID = {
-                .Kp = 0.5, // 0.4
-                .Ki = 0,   // 0
-                .Kd = 0,
-                .IntegralLimit = 3000,
-                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .MaxOut = 8800,
-                .MaxOut_ = -8800,
-                .DeadBand = 0.15,
+                .Kp = DRIVE_SPEED_KP, .Ki = DRIVE_SPEED_KI, .Kd = 0.0f,
+                .DeadBand = DRIVE_SPEED_DEADBAND,
+                .Improve = PID_ConditionalPI,
+                .IntegralLimit = DRIVE_INTEGRAL_LIMIT_RAW,
+                .MaxOut = DRIVE_CURRENT_LIMIT_RAW, .MaxOut_ = -DRIVE_CURRENT_LIMIT_RAW,
             },
         },
 
         .controller_setting_init_config = {
+            .motor_reverse_flag = MOTOR_DIRECTION_REVERSE,
             .angle_feedback_source = MOTOR_FEED,
             .speed_feedback_source = MOTOR_FEED,
             .outer_loop_type = SPEED_LOOP,
-            .close_loop_type = SPEED_LOOP | CURRENT_LOOP,
+            .close_loop_type = SPEED_LOOP,
         },
-
-
         .motor_type = M3508,
     };
 
-    Motor_Init_Config_s chassis_motor_config_2 = {
-        .can_init_config.can_handle = &hcan2,
-
-        .controller_param_init_config = {
-            .speed_PID = {
-                .Kp = 6, // 4.5
-                .Ki = 0,  // 0
-                .Kd = 0.02,  // 0.005
-                .IntegralLimit = 3000,
-                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .DeadBand = 5,
-                .MaxOut = 18000,
-                .MaxOut_ = -18000,
-            },
-            .current_PID = {
-                .Kp = 0.5, // 0.4
-                .Ki = 0,   // 0
-                .Kd = 0,
-                .IntegralLimit = 3000,
-                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .MaxOut = 8800,
-                .MaxOut_ = -8800,
-                .DeadBand = 0.15,
-            },
-        },
-
-        .controller_setting_init_config = {
-            .angle_feedback_source = MOTOR_FEED,
-            .speed_feedback_source = MOTOR_FEED,
-            .outer_loop_type = SPEED_LOOP,
-            .close_loop_type = SPEED_LOOP | CURRENT_LOOP,
-        },
-
-        .motor_type = M3508,
-    };
-
-    chassis_motor_config.can_init_config.tx_id = 1;
-    chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
-    motor_lf = DJIMotorInit(&chassis_motor_config);
-    DJIMotorSetRef(motor_lf, 0);
-
-    chassis_motor_config.can_init_config.tx_id = 2;
-    chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
-    motor_rf = DJIMotorInit(&chassis_motor_config);
-
-    chassis_motor_config_2.can_init_config.tx_id = 4;
-    chassis_motor_config_2.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
-    motor_lb = DJIMotorInit(&chassis_motor_config_2);
-
-    chassis_motor_config_2.can_init_config.tx_id = 3;
-    chassis_motor_config_2.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
-    motor_rb = DJIMotorInit(&chassis_motor_config_2);
+    DJIMotorInstance *drive[SWERVE_WHEEL_NUM];
+    for (unsigned i = 0; i < SWERVE_WHEEL_NUM; ++i) {
+        drive_cfg.can_init_config.tx_id = DRIVE_C620_FIRST_ID + i;
+        drive[i] = DJIMotorInit(&drive_cfg);
+        if (drive[i] == NULL) return;
+        drive[i]->pi_timeout_ms = DRIVE_RX_TIMEOUT_MS;
+        DJIMotorStop(drive[i]);
+    }
+    ChassisPowerInit(drive, steer_motor);
 }
 
 /**
@@ -339,7 +255,7 @@ void ChassisInit(void)
  * @param vx          归一化前后速度
  * @param vy          归一化左右速度（右正）
  * @param wz          归一化偏航角速度
- * @param current     四个轮子的当前角度 rad；当前工程只用 current[0]
+ * @param current     四个轮子的当前角度 rad；按 LF、RF、RB、LB 排列
  * @param theta_out   输出：四个轮子的目标舵向角 rad
  * @param speed_out   输出：四个轮子的带符号速度（归一化）
  */
@@ -442,7 +358,7 @@ static void remote_mag(float *out_vx, float *out_vy, float *out_wz)
  * @brief 舵向控制任务，建议 500Hz 调用。
  * 控制链：
  *   摇杆 -> 45° 逆解 -> 目标角/轮速
- *        -> 角度环 -> 速度环 -> 力矩 -> DMMotorSetTorque()
+ *        -> 角度环 -> 速度环 -> 力矩 -> ChassisPowerCommand()
  *
  * 左拨杆上 = 急停；遥控器离线 = 力矩 0。
  */
@@ -450,12 +366,6 @@ static void remote_mag(float *out_vx, float *out_vy, float *out_wz)
 
 void ChassisTask(void)
 {
-    uint8_t online = AllSteerOnline();
-    float current[4];
-    for (int i = 0; i < 4; i++) 
-    {
-        current[i] = WheelAngle(i);
-    }
     // 1. 读取遥控器：是否允许运行
     uint8_t remote_enable = ReadRemoteCommand();
 
@@ -467,22 +377,16 @@ void ChassisTask(void)
     if (dt > 0.1f) dt = 0.1f; // 防止调试断点导致 dt 突变
 
     // 2. 安全与异常处理（离线/急停）
-    if (/*!online ||*/ !remote_enable)
+    if (!remote_enable || !ChassisPowerReady() ||
+        !(POWER_STEER_GEAR_RATIO > 0.0f) || !(POWER_WHEEL_RADIUS_M > 0.0f))
     {
-        for(int i=0;i<4;i++)
-        {
-            DMMotorSetTorque(steer_motor[i], 0.0f);
-            ResetPID(&angle_pid[i]);
-            ResetPID(&speed_pid[i]);
-            target_wheel_rad[i] = WrapPi(current[i]);   // 停机时，让目标角度强制等于当前角度，防止下次启动飞车
-        }  
+        ChassisPowerCommand(POWER_DISABLED, NULL, NULL);
         control_started = 0;
-        DJIMotorSetRef(motor_lf, 0.0f); 
-        DJIMotorSetRef(motor_lb, 0.0f);
-        DJIMotorSetRef(motor_rf, 0.0f);
-        DJIMotorSetRef(motor_rb, 0.0f);
         return;
     }
+
+    float current[4];
+    for (unsigned i = 0; i < 4; ++i) current[i] = WheelAngle(i);
 
     // 3. 锁定初始角度（第一次上电或急停恢复）
     if (!control_started)
@@ -499,13 +403,8 @@ void ChassisTask(void)
             speed_pid[i].Last_Measure = steer_motor[i]->measure.velocity;
             speed_pid[i].Last_Err = 0.0f;
 
-            DMMotorSetTorque(steer_motor[i], 0.0f);
-        }  
-
-        DJIMotorSetRef(motor_lf, 0.0f);
-        DJIMotorSetRef(motor_lb, 0.0f);
-        DJIMotorSetRef(motor_rf, 0.0f);
-        DJIMotorSetRef(motor_rb, 0.0f);
+        }
+        ChassisPowerCommand(POWER_IDLE, NULL, NULL);
         control_started = 1;
         return;
     }
@@ -537,14 +436,12 @@ void ChassisTask(void)
         for(int i=0;i<4;i++)
         {
             target_wheel_rad[i]   = theta_all[i];
-            target_wheel_speed[i] = speed_all[i] * SWERVE_DRIVE_SCALE;
+            /* Wheel linear speed -> this M3508's rotor degrees per second. */
+            float rotor_scale = SWERVE_MAX_SPEED_M_S / POWER_WHEEL_RADIUS_M * RAD_2_DEGREE *
+                                drive_gear_ratio[i];
+            float max_speed = 1.414f * rotor_scale;
+            target_wheel_speed[i] = fminf(max_speed, fmaxf(-max_speed, speed_all[i] * rotor_scale));
 
-            /* 驱动速度限幅 */
-            if (target_wheel_speed[i] > SWERVE_DRIVE_MAX) 
-                target_wheel_speed[i] = SWERVE_DRIVE_MAX;
-            else if (target_wheel_speed[i] < -SWERVE_DRIVE_MAX) 
-                target_wheel_speed[i] = -SWERVE_DRIVE_MAX;
-            
             delta_theta[i] = WrapPi(target_wheel_rad[i] - current[i]);     // 计算当前轮子离目标角差多少
 
             // 舵向转到0，全力，垂直不发力
@@ -578,44 +475,19 @@ void ChassisTask(void)
         
     }
 
-    // 5. 计算控制量
-    for(int i=0;i<4;i++)
-    {
+    float torque[4];
+    for (unsigned i = 0; i < 4; ++i) {
         float pos = steer_motor[i]->measure.continuous_position;
-
-        float delta = WrapPi(target_wheel_rad[i] - current[i]);   // 需要转的最短路径
-        
-        // 折算过的目标位置
-        float ref_motor = pos + (float)steer_dir[i] * delta;
-    
-        float speed_ref = PIDCalculate(&angle_pid[i], pos, ref_motor);     
-        float torque = PIDCalculate(&speed_pid[i], steer_motor[i]->measure.velocity, speed_ref);  // 内环：速度 -> 力矩
-
-        // // 6. 纯力矩发送
-        DMMotorSetTorque(steer_motor[i], torque);
-        // // target_wheel_speed[0] = -3000.0f;   // 先试负
-        // // target_wheel_speed[0] = +30000.0f; // 再试正
-        DJIMotorSetRef(motor_lf, -target_wheel_speed[0]);
-        DJIMotorSetRef(motor_rf, target_wheel_speed[1]);
-        DJIMotorSetRef(motor_rb, target_wheel_speed[2]);
-        DJIMotorSetRef(motor_lb, -target_wheel_speed[3]);
+        float delta = WrapPi(target_wheel_rad[i] - current[i]);
+        float ref_motor = pos + steer_dir[i] * delta * POWER_STEER_GEAR_RATIO;
+        float speed_ref = PIDCalculate(&angle_pid[i], pos, ref_motor);
+        float old_i = speed_pid[i].Iout;
+        torque[i] = PIDCalculate(&speed_pid[i], steer_motor[i]->measure.velocity, speed_ref);
+        /* Let the integrator unwind, freeze growth while the applied torque is limited. */
+        if (ChassisSteerLimited(i) && fabsf(speed_pid[i].Iout) > fabsf(old_i))
+            speed_pid[i].Iout = old_i;
     }
+    float drive[4] = {-target_wheel_speed[0], target_wheel_speed[1],
+                       target_wheel_speed[2], -target_wheel_speed[3]};
+    ChassisPowerCommand(POWER_MANUAL, drive, torque);
 }
-
-// static float StepProfile(void)
-// {
-//     static float last_ms = 0.0f;
-//     static float t = 0.0f;
-//     float now = DWT_GetTimeline_ms();
-
-//     if (last_ms == 0.0f) last_ms = now;
-//     t += (now - last_ms) / 1000.0f; // 间隔变成秒
-//     last_ms = now;
-
-//     if (t >= 6.0f) t -= 6.0f;
-
-//     if (t < 2.0f)       return  5.0f;
-//     else if (t < 3.0f)  return  0.0f;
-//     else if (t < 5.0f)  return -5.0f;
-//     else                return  0.0f;
-// }

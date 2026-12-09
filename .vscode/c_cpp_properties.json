@@ -10,7 +10,7 @@
         "STM32H723xx",
         "ARM_MATH_CM7"
       ],
-      "compilerPath": "C:/msys64/mingw64/bin/arm-none-eabi-gcc.exe",
+      "compilerPath": "arm-none-eabi-gcc",
       "cStandard": "c11",
       "cppStandard": "c++17",
       "intelliSenseMode": "gcc-arm",

@@ -1,100 +1,83 @@
 #include "power_meter.h"
-#include "general_def.h"
-#include "bsp_dwt.h"
-#include "bsp_log.h"
-#include <stdlib.h>
-#include <string.h>
+#include "power_config.h"
+#include "robot_def.h"
+#include "bsp_can.h"
 
-#ifdef My_try1
-// ----------------------------- My_try1 实现 -----------------------------
-static PowerMeterInstance *power_meter_instances[2] = {NULL};
-static uint8_t pm_idx = 0;
+static PowerMeterSample latest;
+static uint32_t status_ms;
+static uint8_t adc_valid;
 
-void PowerMeterDecodeCallback(CANInstance *_instance) {
-    PowerMeterInstance *meter = (PowerMeterInstance *)_instance->id;
-    uint8_t *rxbuff = (uint8_t *)_instance->rx_buff;
+static uint32_t read_u32_le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+           (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
 
-    // DaemonReload(meter->daemon); // 若需守护进程可开启
-    meter->dt = DWT_GetDeltaT(&meter->feed_cnt);
+static void receive_status(CANInstance *can)
+{
+    if (can->rx_len != 8u) return;
+    uint16_t state = (uint16_t)can->rx_buff[6] | (uint16_t)can->rx_buff[7] << 8;
+    uint32_t now = HAL_GetTick();
+    /* States 0..5 still sample the motor shunt. State 6 retains old ADC values. */
+    adc_valid = state <= 5u;
+    if (!adc_valid || now - status_ms > POWER_METER_TIMEOUT_MS)
+        latest.status = POWER_METER_INVALID;
+    status_ms = now;
+}
 
-    switch (meter->meter_type) {
-        case PM_TYPE_A:
-            // 示例解析（需根据实际协议修改）
-            meter->measure.voltage = (int16_t)((rxbuff[0] << 8) | rxbuff[1]) / 100.0f;
-            // meter->measure.current = (int16_t)((rxbuff[2] << 8) | rxbuff[3]) / 1000.0f;
-            // meter->measure.power   = (int16_t)((rxbuff[4] << 8) | rxbuff[5]) / 10.0f;
-            break;
-        case PM_TYPE_B:
-            meter->measure.voltage = ((rxbuff[0] << 24) | (rxbuff[1] << 16) | (rxbuff[2] << 8) | rxbuff[3]) / 1000.0f;
-            break;
+static void receive_load(CANInstance *can)
+{
+    if (can->rx_len != 8u) return;
+    uint32_t now = HAL_GetTick();
+    PowerMeterSample sample = {0};
+    sample.received_ms = now;
+    sample.rx_interval_ms = latest.packets ? now - latest.received_ms : 0u;
+    sample.packets = latest.packets + 1u;
+    if (!sample.packets) sample.packets = 1u;
+
+    sample.voltage_mV = read_u32_le(can->rx_buff);
+    uint32_t raw = read_u32_le(can->rx_buff + 4);
+    int64_t centiwatts = raw;
+    if (raw & 0x80000000u) centiwatts -= INT64_C(4294967296);
+    int64_t milliwatts = centiwatts * 10;
+    sample.status = POWER_METER_INVALID;
+    if (sample.voltage_mV && milliwatts >= INT32_MIN && milliwatts <= INT32_MAX) {
+        /* 0x2C9 has no current field. I[mA] = P[mW] * 1000 / U[mV]. */
+        int64_t milliamps = milliwatts * 1000 / sample.voltage_mV;
+        if (milliamps >= INT32_MIN && milliamps <= INT32_MAX) {
+            sample.power_mW = (int32_t)milliwatts;
+            sample.current_mA = (int32_t)milliamps;
+            if (adc_valid && now - status_ms <= POWER_METER_TIMEOUT_MS)
+                sample.status = POWER_METER_VALID;
+        }
     }
+    latest = sample;
 }
 
-void PowerMeterLostCallback(void *meter_ptr) {
-    PowerMeterInstance *meter = (PowerMeterInstance *)meter_ptr;
-    LOGWARNING("[power_meter] Power meter lost, id [%d]", meter->can_instance->tx_id);
+void PowerMeterInit(void)
+{
+    /* Receive only. Both filters share a FIFO so callbacks retain bus order. */
+    CAN_Init_Config_s cfg = {
+        .can_handle = CHASSIS_METER_CAN,
+        .rx_id = SUPERCAP_STATUS_ID,
+        .can_module_callback = receive_status
+    };
+    CANRegister(&cfg);
+    cfg.rx_id = SUPERCAP_MOTOR_POWER_ID;
+    cfg.can_module_callback = receive_load;
+    CANRegister(&cfg);
 }
 
-PowerMeterInstance *PowerMeterInit(PowerMeter_Init_Config_s *config) {
-    PowerMeterInstance *instance = (PowerMeterInstance *)malloc(sizeof(PowerMeterInstance));
-    memset(instance, 0, sizeof(PowerMeterInstance));
-    instance->meter_type = config->meter_type;
-
-    config->can_init_config.can_module_callback = PowerMeterDecodeCallback;
-    config->can_init_config.id = instance;
-    instance->can_instance = CANRegister(&config->can_init_config);
-
-    if (pm_idx < 2) {
-        power_meter_instances[pm_idx++] = instance;
-    } else {
-        LOGERROR("[power_meter] Too many power meters registered");
-    }
-    return instance;
+uint8_t PowerMeterRead(PowerMeterSample *out)
+{
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    *out = latest;
+    uint32_t now = HAL_GetTick();
+    uint8_t fresh = adc_valid && now - status_ms <= POWER_METER_TIMEOUT_MS &&
+                    now - out->received_ms <= POWER_METER_TIMEOUT_MS;
+    __set_PRIMASK(mask);
+    if (!out->packets) out->status = POWER_METER_WAITING;
+    else if (!fresh) out->status = POWER_METER_INVALID;
+    return out->status == POWER_METER_VALID;
 }
-
-float PowerMeterGetVoltage(PowerMeterInstance *meter) { return meter->measure.voltage; }
-float PowerMeterGetCurrent(PowerMeterInstance *meter) { return meter->measure.current; }
-float PowerMeterGetPower(PowerMeterInstance *meter)   { return meter->measure.power; }
-#endif // My_try1
-
-#ifdef My_try2
-// ----------------------------- My_try2 实现 -----------------------------
-static PowerMeterInstance *PowerMeter_cap_instance = NULL; // 由调用者保存的实例指针
-
-// CAN接收回调
-static void PowerMeterRxCallback(CANInstance *_instance) {
-    uint8_t *rx_buff = _instance->rx_buff;
-    PowerMeter_Msg_s *Msg = &PowerMeter_cap_instance->cap_msg;
-
-    // 解析16位有符号数据（大端）
-    int16_t vol_raw     = (int16_t)((uint16_t)rx_buff[0] << 8 | (uint16_t)rx_buff[1]);
-    int16_t current_raw = (int16_t)((uint16_t)rx_buff[2] << 8 | (uint16_t)rx_buff[3]);
-    int16_t power_raw   = (int16_t)((uint16_t)rx_buff[4] << 8 | (uint16_t)rx_buff[5]);
-
-    // 根据实际量程转换（假设电压0.01V，电流0.1A，功率0.01W）
-    Msg->vol     = vol_raw     / 100.0f;
-    Msg->current = current_raw / 1000.0f;
-    Msg->power   = power_raw   / 100.0f;
-}
-
-PowerMeterInstance *PowerMeterInit(PowerMeter_Init_Config_s *powermeter_config) {
-    PowerMeter_cap_instance = (PowerMeterInstance *)malloc(sizeof(PowerMeterInstance));
-    memset(PowerMeter_cap_instance, 0, sizeof(PowerMeterInstance));
-
-    powermeter_config->can_config.can_module_callback = PowerMeterRxCallback;
-    PowerMeter_cap_instance->can_ins = CANRegister(&powermeter_config->can_config);
-    return PowerMeter_cap_instance;
-}
-
-void PowerMeterSend(PowerMeterInstance *instance, uint8_t *data) {
-    memcpy(instance->can_ins->tx_buff, data, 8);
-    CANTransmit(instance->can_ins, 1);
-}
-
-float PowerMeterGetTotalPower(void) {
-    if (PowerMeter_cap_instance != NULL) {
-        return PowerMeter_cap_instance->cap_msg.power;
-    }
-    return 0.0f;
-}
-#endif // My_try2

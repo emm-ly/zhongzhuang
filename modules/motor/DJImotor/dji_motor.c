@@ -1,3 +1,4 @@
+#include <math.h>
 #include "dji_motor.h"
 #include "general_def.h"
 #include "bsp_dwt.h"
@@ -51,6 +52,15 @@ static CANInstance sender_assignment[6] = {
  *        flag的初始化在 MotorSenderGrouping()中进行
  */
 static uint8_t sender_enable_flag[9] = {0};
+static uint8_t sender_tx_failed[9];
+
+uint8_t DJIMotorPIReady(const DJIMotorInstance *motor, uint32_t now)
+{
+    return motor->pi_rx_valid && now - motor->pi_rx_ms < motor->pi_timeout_ms &&
+           DaemonIsOnline(motor->daemon) && isfinite(motor->measure.speed_aps) &&
+           !sender_tx_failed[motor->sender_group];
+}
+
 
 /**
  * @brief 根据电调/拨码开关上的ID,根据说明书的默认id分配方式计算发送ID和接收ID,
@@ -161,6 +171,21 @@ static void DecodeDJIMotor(CANInstance *_instance)
     DJIMotorInstance *motor = (DJIMotorInstance *)_instance->id;
     DJI_Motor_Measure_s *measure = &motor->measure; // measure要多次使用,保存指针减小访存开销
 
+    uint8_t seed_speed = 0;
+    if (motor->motor_controller.speed_PID.Improve == PID_ConditionalPI) {
+        if (_instance->rx_len != 8u) {
+            motor->pi_rx_valid = 0;
+            return;
+        }
+        uint32_t now = HAL_GetTick();
+        if (!motor->pi_rx_valid || now - motor->pi_rx_ms >= motor->pi_timeout_ms) {
+            ++motor->pi_rx_epoch;
+            /* Seed the existing speed filter with the first fresh rotor speed. */
+            seed_speed = 1;
+        }
+        motor->pi_rx_ms = now;
+        motor->pi_rx_valid = 1;
+    }
     DaemonReload(motor->daemon);
     motor->dt = DWT_GetDeltaT(&motor->feed_cnt);
 
@@ -168,10 +193,15 @@ static void DecodeDJIMotor(CANInstance *_instance)
     measure->last_ecd = measure->ecd;
     measure->ecd = ((uint16_t)rxbuff[0]) << 8 | rxbuff[1];
     measure->angle_single_round = ECD_ANGLE_COEF_DJI * (float)measure->ecd;
-    measure->speed_aps = (1.0f - SPEED_SMOOTH_COEF) * measure->speed_aps +
-                         RPM_2_ANGLE_PER_SEC * SPEED_SMOOTH_COEF * (float)((int16_t)(rxbuff[2] << 8 | rxbuff[3]));
+    measure->feedback_rpm = (int16_t)((uint16_t)rxbuff[2] << 8 | rxbuff[3]);
+    measure->feedback_current = (int16_t)((uint16_t)rxbuff[4] << 8 | rxbuff[5]);
+    if (seed_speed)
+        measure->speed_aps = RPM_2_ANGLE_PER_SEC * (float)measure->feedback_rpm;
+    else
+        measure->speed_aps = (1.0f - SPEED_SMOOTH_COEF) * measure->speed_aps +
+                             RPM_2_ANGLE_PER_SEC * SPEED_SMOOTH_COEF * (float)measure->feedback_rpm;
     measure->real_current = (1.0f - CURRENT_SMOOTH_COEF) * measure->real_current +
-                            CURRENT_SMOOTH_COEF * (float)((int16_t)(rxbuff[4] << 8 | rxbuff[5]));
+                            CURRENT_SMOOTH_COEF * (float)measure->feedback_current;
     measure->temperature = rxbuff[6];
 
     // 多圈角度计算,前提是假设两次采样间电机转过的角度小于180°,自己画个图就清楚计算过程了
@@ -246,6 +276,13 @@ void DJIMotorChangeFeed(DJIMotorInstance *motor, Closeloop_Type_e loop, Feedback
 
 void DJIMotorStop(DJIMotorInstance *motor)
 {
+    if (motor->stop_flag != MOTOR_STOP &&
+        motor->motor_controller.speed_PID.Improve == PID_ConditionalPI) {
+        PIDResetPI(&motor->motor_controller.speed_PID);
+        motor->set_value = 0;
+        motor->pi_request_raw = 0;
+        motor->pi_updated = 0;
+    }
     motor->stop_flag = MOTOR_STOP;
 }
 
@@ -278,7 +315,14 @@ void DJIMotorSetValue(DJIMotorInstance *motor, float ref)
 }
 
 // 为所有电机实例计算三环PID,发送控制报文
-void DJIMotorControl()
+static void (*output_hook)(void);
+
+void DJIMotorSetOutputHook(void (*hook)(void))
+{
+    output_hook = hook;
+}
+
+void DJIMotorControl(void)
 {
     // 直接保存一次指针引用从而减小访存的开销,同样可以提高可读性
     uint8_t group, num; // 电机组号和组内编号
@@ -295,6 +339,39 @@ void DJIMotorControl()
         motor_setting = &motor->motor_settings;
         motor_controller = &motor->motor_controller;
         measure = &motor->measure;
+
+        uint8_t feedback_clocked_pi = motor_controller->speed_PID.Improve == PID_ConditionalPI;
+        float speed_feedback = 0.0f;
+        if (feedback_clocked_pi) {
+            motor->pi_updated = 0;
+            /* Snapshot the sample, generation and timestamp from the same RX IRQ. */
+            uint32_t irq = __get_PRIMASK();
+            __disable_irq();
+            uint8_t ready = DJIMotorPIReady(motor, HAL_GetTick());
+            uint32_t seq = motor->daemon->reload_cnt;
+            uint32_t epoch = motor->pi_rx_epoch;
+            uint32_t sample_ms = motor->pi_rx_ms;
+            speed_feedback = measure->speed_aps;
+            __set_PRIMASK(irq);
+            if (!ready || motor->stop_flag == MOTOR_STOP) {
+                DJIMotorStop(motor);
+                motor->pi_used_seq = seq;
+                motor->set_value = 0;
+                continue;
+            }
+            if (seq == motor->pi_used_seq && epoch == motor->pi_used_epoch) {
+                /* The output hook owns set_value. Always limit the original PI request. */
+                motor->set_value = motor->pi_request_raw;
+                continue;
+            }
+            if (epoch != motor->pi_used_epoch ||
+                sample_ms - motor->pi_used_ms >= motor->pi_timeout_ms)
+                PIDResetPI(&motor_controller->speed_PID);
+            motor->pi_used_seq = seq;
+            motor->pi_used_epoch = epoch;
+            motor->pi_used_ms = sample_ms;
+        }
+
         pid_ref = motor_controller->pid_ref; // 保存设定值,防止motor_controller->pid_ref在计算过程中被修改
         if (motor_setting->motor_reverse_flag == MOTOR_DIRECTION_REVERSE)
             pid_ref *= -1; // 设置反转
@@ -320,7 +397,7 @@ void DJIMotorControl()
             if (motor_setting->speed_feedback_source == OTHER_FEED)
                 pid_measure = *motor_controller->other_speed_feedback_ptr;
             else // MOTOR_FEED
-                pid_measure = measure->speed_aps;
+                pid_measure = feedback_clocked_pi ? speed_feedback : measure->speed_aps;
             // 更新pid_ref进入下一个环
             pid_ref = PIDCalculate(&motor_controller->speed_PID, pid_measure, pid_ref);
         }
@@ -336,18 +413,20 @@ void DJIMotorControl()
         if (motor_setting->feedback_reverse_flag == FEEDBACK_DIRECTION_REVERSE)
             pid_ref *= -1;
 
-        // 获取最终输出
-        set = (int16_t)pid_ref;
-        
-        // 分组填入发送数据
+        motor->set_value = (motor->stop_flag == MOTOR_STOP || !isfinite(pid_ref)) ? 0 :
+                          (int16_t)fmaxf(-32768.0f, fminf(32767.0f, pid_ref));
+        if (feedback_clocked_pi) {
+            motor->pi_request_raw = motor->set_value;
+            motor->pi_updated = 1;
+        }
+    }
+
+    if (output_hook) output_hook();
+    for (size_t i = 0; i < idx; ++i) {
+        motor = dji_motor_instance[i];
+        set = motor->set_value;
         group = motor->sender_group;
         num = motor->message_num;
-                if(motor->debug_flag==1)
-        {
-
-                // set=10000000;
-
-        }
         sender_assignment[group].tx_buff[2 * num] = (uint8_t)(set >> 8);         // 低八位
         sender_assignment[group].tx_buff[2 * num + 1] = (uint8_t)(set & 0x00ff); // 高八位
 
@@ -365,7 +444,15 @@ void DJIMotorControl()
     {
         if (sender_enable_flag[i])
         {
-            CANTransmit(&sender_assignment[i], 1);
+            sender_tx_failed[i] = !CANTransmit(&sender_assignment[i], 1);
+            if (sender_tx_failed[i]) {
+                for (size_t j = 0; j < idx; ++j) {
+                    DJIMotorInstance *affected = dji_motor_instance[j];
+                    if (affected->sender_group == i &&
+                        affected->motor_controller.speed_PID.Improve == PID_ConditionalPI)
+                        DJIMotorStop(affected);
+                }
+            }
         }
     }
 }

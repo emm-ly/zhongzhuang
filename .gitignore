@@ -2,3 +2,6 @@
 
 # 本地个人配置（不上传云端）
 /.claude/
+
+# SEGGER Ozone local session and window layout
+*.jdebug.user

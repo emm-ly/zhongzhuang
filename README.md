@@ -1,224 +1,67 @@
-# robot —— 单路舵轮：DM4310 + MIT 纯力矩
+# DMC02 四舵轮底盘功率控制
 
-从 `D:\AAA_Robot\2026_zzu_sentry-main` 移植底层后，先实现**一路舵向**：
+四台 M3508 各自运行单速度环 PI，共用一组功率模型参数和一个 C620 支路预算。四台 DM4310 独立供电，按各自的舵向角度环、速度环输出 MIT 力矩。ICI 800 W 超电板测量四个 C620 的合计功率。上电后由 UART5 遥控器给定底盘运动，左拨杆上档急停。
 
-- 舵向电机：**DM-J4310**，CAN ID=1，MST ID=0x11；
-- 控制模式：**MIT 纯力矩**；
-- MIT 帧固定 `p_des=0, v_des=0, Kp=0, Kd=0`，只把 `t_ff` 发出去；
-- 应用层串级 PID：**角度环 → 速度环 → 力矩**；
-- 轮向 3508 还没有写，代码里也还没有初始化；
-- 已用 `arm-none-eabi-gcc` 编译链接通过，**未上机**。
+## 接线
 
----
+轮序固定为 LF 左前、RF 右前、RB 右后、LB 左后。三路 FDCAN 外设均使用经典 CAN、11 位标准帧、1 Mbit/s。
 
-## 1. 代码结构
+| DMC02 接口 | RX / TX 引脚 | 设备与标准帧 ID |
+| --- | --- | --- |
+| CAN1 | PD0 / PD1 | 四个 C620 编号 1、2、3、4。主控发 `0x200`，四个有符号电流码依轮序排列，反馈 `0x201`～`0x204` |
+| CAN2 | PB5 / PB6 | 四个 4310 的 ESC_ID 为 `0x01`～`0x04`，MST_ID 为 `0x11`～`0x14`。常规 MIT 力矩指令发到各自的 ESC_ID |
+| CAN3 | PD12 / PD13 | ICI 超电板。主控接收 `0x2C7` 状态和 `0x2C9` 电机侧功率 |
 
-```text
-application/
-├── robot_def.h              # ★ 4310 ID / 方向 / 零点 / PID / 限幅
-├── robot.c / robot.h        # RobotInit / RobotTask
-├── robot_task.h             # FreeRTOS 任务（motor 1kHz / robot 500Hz / daemon 100Hz）
-└── chassis/
-    ├── chassis.c            # 遥控器解析 + 目标角 + 串级 PID + DMMotorSetTorque()
-    └── chassis.h            # ChassisInit / ChassisTask / 调试变量
-```
+超电板 CN3 接母线输入，CN1 接 C620 支路（2 脚 VBUS、1 脚 MOTOR_GND），支路回流经过 R55。CAN 通信座 CN6 的 1 脚是 CAN_L，2 脚是 CAN_H。保持 4310 独立供电。`0x2C9` 前四字节为小端无符号电压（mV），后四字节为小端有符号功率（0.01 W）。本模板使用接收遥测的方式，超电额外额度和裁判输入初始为零。[设备与 ID 配置](application/robot_def.h) · [CubeMX 工程](robot.ioc) · [功率帧解码](modules/power_meter/power_meter.c)
 
-没有 `cmd` 模块，也没有发布/订阅；控制链路全部在 `chassis.c` 里。
+## 驱动 PI
 
-底层仍保留：`bsp/`、`modules/`、`Core/`、`Drivers/`、`Middlewares/`、`USB_DEVICE/`。
+四台 3508 使用独立的积分和历史状态。每台电机收到新的有效反馈时，用目标转子速度与反馈速度之差计算 PI。速度误差单位为度/秒，积分时间单位为秒，PI 直接输出 C620 电流码。当前参数为 **Kp = 1.2、Ki = 0.2、Kd = 0**。进入 5 度/秒死区后保留积分输出，积分限幅 ±3000，电流指令限幅 ±8800。C620 电流码 16384 对应 20 A。[PI 参数](application/robot_def.h) · [驱动注册](application/chassis/chassis.c) · [PI 实现](modules/algorithm/controller.c)
 
----
+电机任务在 CAN1 打包前执行整车功率限制。内部抗饱和使用包含本拍积分增量的候选输出。下游功率限幅时，只回退使饱和进一步加重的本拍积分增量。两帧反馈之间保留原始 PI 请求，每次用最新功率预算重新限幅。失能或联锁触发时清除积分，恢复时从新反馈开始计算。[电机驱动](modules/motor/DJImotor/dji_motor.c) · [限幅与下发](application/chassis/chassis_power.c)
 
-## 2. 控制链
+## 四驱支路统一模型
+
+模型采用港科 RM2024-PowerModule 的形式，可对照原包中 `Mecanum_and_Omni/PowerController.cpp` 的 `estimatedPower`。这里统一使用转子侧单位。四台电机可以有不同的转速、电流和转向。
 
 ```text
-遥控器右摇杆 / 回中
-        │
-        ▼
-  目标角度 target_wheel(rad)
-        │  Δ = wrap(target_wheel - current_wheel)
-        ▼
-  角度环 PID  (Kp=8, Kd=0.15)  ──► 目标速度 speed_ref(rad/s)
-        │
-        ▼
-  速度环 PID  (Kp=1.2, Ki=0.05) ──► 力矩 torque(Nm)
-        │
-        ▼
-  DMMotorSetTorque(motor, torque)
-        │
-        ▼
-  DM4310 MIT 帧：p_des=v_des=Kp=Kd=0，t_ff=torque
+τᵢ = Kt × Iᵢ
+P  = K3 + Σ(τᵢ × ωᵢ) + K1 × Σ|ωᵢ| + K2 × Σ(τᵢ²)    i = LF、RF、RB、LB
 ```
 
-- 角度/速度/力矩单位：rad、rad/s、Nm。
-- 轮系角度 0 = 轮子朝车头正前方；正方向逆时针。
-- 角度误差用 `WrapPi()` 折到 ±π；目标电机位置用
-  `pos + STEER_DIR * Δ`，避免多圈/越界跳变。
-- 力矩最终限幅 `±STEER_TORQUE_LIMIT_NM`（默认 8Nm）。
-- 目标角度软限位 `±STEER_TARGET_LIMIT_RAD`（默认 ±π）。
-- 纯力矩命令超时：上层超过 100ms 没再调用 `DMMotorSetTorque()`，驱动自动
-  把 `t_ff` 置 0（`DM_TORQUE_CMD_TIMEOUT_MS`）。
+**标定完成后，在一个文件里填一组系数即可。** 下表保留原正式工程的临时初值。K1、K2 和 K3 待四个 C620 接在同一支路后标定，单轮报告中的静耗只对应那次接线。[共享参数与功率预算](application/chassis/power_config.h)
 
----
+| 配置项 | 模板初值 | 含义 |
+| --- | ---: | --- |
+| `SHARED_POWER_KT` | 0.01562 | 固定转子力矩常数，N·m/A |
+| `SHARED_POWER_K1` | 0.005 | 绝对转速损耗，W/(rad/s) |
+| `SHARED_POWER_K2` | 800 | 力矩平方损耗，W/(N·m)²，支持填 0 |
+| `SHARED_POWER_IDLE_W` | 5 | K3，整条支路的静态截距，求和时只计一次 |
+| `SHARED_POWER_METER_ZERO_W` | 0 | 独立测得的功率板零偏，W，与拟合时的零偏设置一致 |
 
-## 3. DM4310 MIT 纯力矩帧
+若拟合表达式的铜损项为 `R × ΣIᵢ²`，则这里填 `K2 = R / Kt²`。四个减速比配置用于从轮速换算驱动转子给定，当前均为 20.3175。使用已经按转子侧拟合的参数时，模型无需再乘减速比。
 
-手册 MIT 帧：
+### 限功率与保护
 
-```text
-D[0] D[1] : p_des[15:0]
-D[2] D[3] : v_des[11:0] | Kp[11:8]
-D[4]      : Kp[7:0]
-D[5] D[6] : Kd[11:0] | t_ff[11:8]
-D[7]      : t_ff[7:0]
+1. 本地默认上限为 45 W，预留 4 W 余量。每个新的有效功率帧可通过功率反馈 PI 进一步收紧可用预算。将来可通过 `ChassisPowerSetSources()` 接入裁判功率、缓冲能量和超电可用额度。
+2. 使用每轮实际转子速度和请求电流计算四驱总需求。预计超预算时，求一个公共电流比例 `s ∈ [0,1]`，四个驱动电流同比例缩小，保留方向和力矩比例。机械项随 `s` 变化，铜损随 `s²` 变化，K2 为零时使用线性解。在线预测保留有符号机械功率。限幅求解仅给正机械功率分配预算，制动回馈与负的测量截距均不增加可用额度。[功率模型与求解](application/chassis/power_model.c)
+3. 正常限功率时，4310 继续执行舵向闭环。急停、遥控失联、任一驱动或舵向离线、CAN 总线故障、底盘命令超过 15 ms、功率或状态帧超过 120 ms、ADC 状态异常，都会使整车驱动电流与舵向力矩归零。3508 单路反馈超时为 10 ms。实测功率达到上限的 125% 触发卸载，降至 90% 或以下且联锁条件满足后才恢复。[运行时联锁](application/chassis/chassis_power.c)
+
+## 编译、烧录和调试
+
+在 VS Code 打开工程根目录，将 Arm GCC、MinGW Make 和 SEGGER 的 `JLink.exe` 加入 PATH。在终端执行以下命令。第一行编译，第二行通过 SWD 烧录并复位 STM32H723VG。
+
+```powershell
+mingw32-make -j24
+mingw32-make download_jlink
 ```
 
-本工程固定 `p_des=0, v_des=0, Kp=0, Kd=0`，只填 `t_ff`。
+CubeMX 生成 `Makefile`，项目的 `GNUmakefile` 补充应用层编译和 J-Link 目标。调试符号在 `build/robot.elf`，固件在 `build/robot.hex`。在 Ozone 或 GDB 展开 `chassis_power_status` 即可查看同一拍的结果。
 
-以 `T_MAX=10Nm` 为例，`t_ff=1Nm` 时原始帧就是：
-
-```text
-7F FF 7F F0 00 00 08 CC
-```
-
-和达妙调试助手里的手动发送帧一致。驱动里用
-`DMMotorSetTorque(motor, torque)` 设置力矩，`DMMotorTask` 负责按
-`DM_MOTOR_TASK_DELAY_MS=2ms` 周期发送。
-
-> 注意：MIT 的映射是线性的，**全 0 原始帧不是 0 力矩**（t_ff 全 0 对应 -10Nm）。
-> 驱动在 `DMMotorStop()` 时发的是物理 0 力矩帧，不是 `memset(0)`。
-
----
-
-## 4. 遥控器映射
-
-| 操作 | 行为 |
-| ---- | ---- |
-| 左拨杆 上 | 急停：力矩 0，PID 复位 |
-| 左拨杆 中/下 | 允许运行 |
-| 右拨杆 上 | 目标角度强制回 0 |
-| 右拨杆 中/下 | 右摇杆左右控制目标角度，默认满偏 ±90° |
-| 遥控器离线 | 力矩 0 |
-
-- 方向反了改 `STEER_RC_SIGN`（+1/-1）。
-- 角度范围改 `STEER_CMD_MAX_RAD`。
-- 遥控器仍是 UART5 / DBUS。
-
----
-
-## 5. 首次上电/调试
-
-1. **DM4310 ID**
-   - 达妙助手里设 CAN ID=1、MST ID=0x11、1Mbps；
-   - 代码启动时会读模式，不是 MIT 就切到 MIT 并存 flash。
-2. **零点**
-   - 推荐轮子摆正，在助手里“保存零点”，`STEER_ZERO_OFFSET_RAD` 保持 0；
-   - 或者把摆正时的 `position` 填进 `STEER_ZERO_OFFSET_RAD`。
-3. **方向**
-   - 手动转轮子，看 `measure.position` 增大/减小；
-   - 与轮系角度方向相反时，`STEER_DIR` 改成 `-1`。
-4. **架空测试**
-   - 上电先别装轮子/架空；
-   - 左拨杆中/下，右摇杆慢慢给角度；
-   - Ozone 看 `chassis_dbg_angle_rad / target / error / torque_cmd`。
-5. **调 PID**
-   - 先只给角度环 P，能回中不抖；
-   - 再加角度环 D 抑制超调；
-   - 速度环 P 从小到大，最后加一点 I 消静差；
-   - 力矩限幅先 3~5Nm，确认机械/供电没问题再加大。
-
-### 调试变量（Ozone Watch）
-
-```c
-chassis_dbg_angle_rad        // 当前轮系角度 rad
-chassis_dbg_target_rad       // 目标轮系角度 rad
-chassis_dbg_speed_ref_rad_s  // 角度环输出（目标速度）
-chassis_dbg_torque_cmd_nm    // 下发 t_ff
-chassis_dbg_error_rad        // 角度误差（±π）
-chassis_dbg_online           // 反馈在线
-chassis_dbg_enabled          // 闭环中
-diag_tx_buf32[2]             // DM 最近一帧原始 8 字节
-diag_can_id                  // DM 当前发送 ID
-```
-
----
-
-## 6. 主要调参入口（`application/robot_def.h`）
-
-| 宏 | 默认 | 说明 |
-| -- | ---- | ---- |
-| `STEER_DM_CAN_ID` / `STEER_DM_MST_ID` | 1 / 0x11 | 达妙 CAN ID / 反馈 ID |
-| `STEER_DIR` | +1 | 舵向安装方向 |
-| `STEER_ZERO_OFFSET_RAD` | 0 | 轮子朝前时的电机读数 |
-| `STEER_P_MAX_RAD` / `V_MAX` / `T_MAX` | 12.5 / 30 / 10 | 与电机 PMAX/VMAX/TMAX 一致 |
-| `STEER_TORQUE_LIMIT_NM` | 8 | 最终力矩限幅 |
-| `STEER_TARGET_LIMIT_RAD` | π | 目标角度软限位 |
-| `STEER_CMD_MAX_RAD` | π/2 | 摇杆满偏目标角 |
-| `STEER_RC_SIGN` | +1 | 摇杆方向 |
-| `STEER_ANGLE_PID_*` | 8 / 0 / 0.15 | 角度环 |
-| `STEER_SPEED_PID_*` | 1.2 / 0.05 / 0 | 速度环 |
-
-> `STEER_ANGLE_PID_MAX_OUT` 同时是目标速度上限（默认 12rad/s），
-> `STEER_SPEED_PID_MAX_OUT` 同时是力矩上限（默认 8Nm）。
-
----
-
-## 7. 任务与频率
-
-| 任务 | 频率 | 说明 |
-| ---- | ---- | ---- |
-| Motor Task | 1kHz | 给以后 3508 预留；当前没有注册 DJI 电机 |
-| Robot Task | 500Hz | `ChassisTask()`：遥控器 + 串级 PID |
-| Daemon Task | 100Hz | 掉线检测 + FDCAN bus-off 恢复 |
-| DM Task | 500Hz | `DM_MOTOR_TASK_DELAY_MS=2ms`，发 MIT 帧 |
-
-`DMMotorControlInit()` 在 `OSTaskInit()` 里、所有 `DMMotorInit()` 之后调用。
-
----
-
-## 8. 编译
-
-```bash
-mingw32-make -j8
-# 或
-make -j8 GCC_PATH=/c/msys64/mingw64/bin
-```
-
-输出 `build/robot.elf / .hex / .bin`。
-
-如果环境里 make 派生 shell 受限，可以直接：
-
-```bash
-python tools/verify_build.py --jobs 8
-```
-
-它读取 Makefile 的源文件/头文件列表，直接调用 `arm-none-eabi-gcc` 编译并链接。
-本工程当前已经用这种方式编译链接通过。
-
-烧录：
-
-```bash
-mingw32-make download_jlink     # JFlash，路径见 Makefile 的 JFLASH
-```
-
----
-
-## 9. 当前限制 / 下一步
-
-- 只有**一路舵向**，还没有 3508 轮向、四轮运动学、小陀螺；
-- 没有 IMU / 视觉 / 裁判系统；
-- 纯力矩 MIT 没有使用电机内部的位置/速度环，全部依赖应用层串级 PID，
-  所以 PID 和机械负载强相关，必须按实车调；
-- 力矩限幅默认 8Nm，先小后大；
-- `modules/referee`、`modules/master_machine` 仍保留源码但未加入 Makefile
-  （引用了旧 application 的类型）；
-- 其它模块（IMU、super_cap、power_meter 等）已编译但未 Init。
-
----
-
-## 10. 参考
-
-- 达妙 DM-J4310P-2EC 说明书：`docs/DM-J4310P-2EC减速电机说明书V1.1  定稿(2).pdf`
-- 调试工具截图：`docs/4310_dm_tool.png`
-- 更完整的 4310/3508 API、单位换算、舵轮公式：`docs/PORTING_NOTES.md`
-- 旧工程：`D:\AAA_Robot\2026_zzu_sentry-main`（MIT License，见 `LICENSE`）
+| 变量 | 含义 |
+| --- | --- |
+| `rotor_rpm[4]`、`feedback_raw[4]` | 各 C620 返回的原始转子 rpm 和电流码 |
+| `requested_raw[4]`、`applied_raw[4]`、`scale` | 限制前与实际打包的电流码，以及四驱公共比例 |
+| `meter_raw_w`、`measured_w`、`meter_age_ms` | 超电板原始功率、扣零偏后的实测功率和帧龄；首次功率帧到达前的帧龄为 −1（电机任务运行后） |
+| `requested_model_w`、`applied_model_w`、`feedback_model_w` | 分别用请求电流、实际下发整数电流码、实测电流计算的支路功率 |
+| `limit_w`、`model_budget_w`、`meter_valid`、`motors_online`、`ready`、`tripped` | 总预算、余量和反馈修正后的预算、遥测与八台电机状态、联锁就绪和超功率卸载标志 |

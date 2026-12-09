@@ -36,6 +36,7 @@ typedef enum
     PID_OutputFilter = 0b00010000,                // 0001 0000
     PID_ChangingIntegrationRate = 0b00100000,     // 0010 0000
     PID_DerivativeFilter = 0b01000000,            // 0100 0000
+    PID_ConditionalPI = 1u << 8,  /* Standalone PI mode; mutually exclusive with legacy flags. */
     PID_ErrorHandle = 0b10000000,                 // 1000 0000
 } PID_Improvement_e;
 
@@ -95,6 +96,7 @@ typedef struct
     float dt;
 
     PID_ErrorHandler_t ERRORHandler;
+    uint8_t pi_started;
 } PIDInstance;
 
 /* 用于PID初始化的结构体*/
@@ -134,6 +136,7 @@ void PIDInit(PIDInstance *pid, PID_Init_Config_s *config);
  * @return float  PID计算输出
  */
 float PIDCalculate(PIDInstance *pid, float measure, float ref);
+void PIDResetPI(PIDInstance *pid);
 
 /**
  * @brief 折算目标角度到PI

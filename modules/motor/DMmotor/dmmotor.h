@@ -8,9 +8,7 @@
 
 #define DM_MOTOR_CNT 4
 
-/* DM 电机控制任务周期(ms)。
- * 当前只驱动 1 路舵向 4310，2ms(500Hz) 的力矩刷新足够快；
- * 以后 4 个 4310 + 4 个 3508 同挂 FDCAN1 时，建议改成 5ms(200Hz) 降总线负载。 */
+/* 四台舵向共用 CAN2，每台 2 ms 刷新一次 MIT 力矩。 */
 #ifndef DM_MOTOR_TASK_DELAY_MS
 #define DM_MOTOR_TASK_DELAY_MS 2
 #endif

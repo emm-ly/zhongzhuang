@@ -22,14 +22,12 @@ void OnProjectLoad (void) {
   //
   // Dialog-generated settings
   //
-  Project.AddPathSubstitute ("D:/keil/robot", "$(ProjectDir)");
-  Project.AddPathSubstitute ("d:/keil/robot", "$(ProjectDir)");
   Project.SetDevice ("STM32H723VG");
   Project.SetHostIF ("USB", "");
   Project.SetTargetIF ("SWD");
   Project.SetTIFSpeed ("4 MHz");
   Project.AddSvdFile ("$(InstallDir)/Config/CPU/Cortex-M7F.svd");
-  Project.AddSvdFile ("D:/浏览器下载/3872.MSPM0G350X.svd");
+  Project.AddSvdFile ("$(ProjectDir)/STM32H723.svd");
   //
   // User settings
   //

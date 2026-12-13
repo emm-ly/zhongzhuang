@@ -169,6 +169,7 @@ static void sbus_to_rc(const uint8_t *sbus_buf)
  */
 static void RemoteControlRxCallback()
 {
+    if (rc_usart_instance->received_length != REMOTE_CONTROL_FRAME_SIZE) return;
     DaemonReload(rc_daemon_instance);         // 先喂狗
     sbus_to_rc(rc_usart_instance->recv_buff); // 进行协议解析
 }
@@ -209,6 +210,6 @@ RC_ctrl_t *RemoteControlInit(UART_HandleTypeDef *rc_usart_handle)
 uint8_t RemoteControlIsOnline()
 {
     if (rc_init_flag)
-        return DaemonIsOnline(rc_daemon_instance);
+        return rc_daemon_instance->reload_cnt != 0u && DaemonIsOnline(rc_daemon_instance);
     return 0;
 }

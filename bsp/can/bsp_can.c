@@ -295,43 +295,31 @@ void CANBusOffRecovery(void)
  * @param _fdhcan
  * @param fifox passed to HAL_CAN_GetRxMessage() to get mesg from a specific fifo
  */
-static void FDCANFIFOxCallback(FDCAN_HandleTypeDef *_hfdcan, uint32_t fifox)
+static void FDCANFIFOxCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t fifo)
 {
-    static FDCAN_RxHeaderTypeDef rxconf; // 同上
-	static uint16_t DataLength = 0;
-    static uint8_t fdcan_rx_buff[8];
-    while (HAL_FDCAN_GetRxFifoFillLevel(_hfdcan, fifox)) // FIFO不为空,有可能在其他中断时有多帧数据进入
-    {
-        HAL_FDCAN_GetRxMessage(_hfdcan, fifox, &rxconf, fdcan_rx_buff); // 从FIFO中获取数据
-		//解析数据长度
-		if(((rxconf.DataLength >> 16) & 0xF)>=0 && ((rxconf.DataLength >> 16) & 0xF)<=8)
-		{
-			DataLength=(rxconf.DataLength >> 16) & 0xF; // 保存接收到的数据长度
-		}
-		else
-		{
-			DataLength=0;
-		}
-        if(rxconf.RxFrameType==FDCAN_DATA_FRAME && rxconf.IdType==FDCAN_STANDARD_ID)
-        {
-        	for (size_t i = 0; i < idx; ++i)
-			{
-        		// 两者相等说明这是要找的实例
-				if (_hfdcan == can_instance[i]->can_handle && rxconf.Identifier == can_instance[i]->rx_id)
-				{
-					if (can_instance[i]->can_module_callback != NULL) // 回调函数不为空就调用
-					{
-						can_instance[i]->rx_len = DataLength;               // 保存接收到的数据长度
-						memcpy(can_instance[i]->rx_buff, fdcan_rx_buff, can_instance[i]->rx_len); // 消息拷贝到对应实例
-						can_instance[i]->can_module_callback(can_instance[i]);     // 触发回调进行数据解析和处理
-					}
-					break; // 匹配已处理, 跳出for继续while处理FIFO剩余帧(不能return, 否则每次中断只处理一帧)
-				}
-			}
+    FDCAN_RxHeaderTypeDef header;
+    /* HAL copies the DLC-indicated payload before returning the frame header. */
+    uint8_t payload[64];
+    while (HAL_FDCAN_GetRxFifoFillLevel(hfdcan, fifo)) {
+        if (HAL_FDCAN_GetRxMessage(hfdcan, fifo, &header, payload) != HAL_OK)
+            break;
+        if (header.IdType != FDCAN_STANDARD_ID || header.RxFrameType != FDCAN_DATA_FRAME ||
+            header.FDFormat != FDCAN_CLASSIC_CAN || header.DataLength > FDCAN_DLC_BYTES_8)
+            continue;
+
+        for (size_t i = 0; i < idx; ++i) {
+            CANInstance *instance = can_instance[i];
+            if (instance->can_handle != hfdcan || instance->rx_id != header.Identifier)
+                continue;
+            if (instance->can_module_callback) {
+                instance->rx_len = (uint8_t)(header.DataLength >> 16);
+                memcpy(instance->rx_buff, payload, instance->rx_len);
+                instance->can_module_callback(instance);
+            }
+            break;
         }
     }
 }
-
 
 void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 {

@@ -23,6 +23,9 @@
 
 #define DJI_MOTOR_CNT 12
 
+/* Optional final-current filter, called once per group update before CAN packing. */
+void DJIMotorSetOutputHook(void (*hook)(void));
+
 /* 滤波系数设置为1的时候即关闭滤波 */
 #define SPEED_SMOOTH_COEF 0.85f      // 最好大于0.85
 #define CURRENT_SMOOTH_COEF 0.9f     // 必须大于0.9
@@ -35,6 +38,7 @@ typedef struct
     uint16_t ecd;             // 0-8191,刻度总共有8192格
     float angle_single_round; // 单圈角度
     float speed_aps;          // 角速度,单位为:度/秒
+    int16_t feedback_rpm, feedback_current; /* Unfiltered C620 CAN fields for identification. */
     int16_t real_current;     // 实际电流
     uint8_t temperature;      // 温度 Celsius
 
@@ -63,12 +67,22 @@ typedef struct
     Motor_Working_Type_e stop_flag; // 启停标志
 
     DaemonInstance* daemon;
+
+    /* Used only by the opt-in feedback-clocked speed PI. */
+    int16_t pi_request_raw;   /* Held pre-limiter request until the next RX sample. */
+    uint8_t pi_updated;       /* An integration step was evaluated this control tick. */
+    uint32_t pi_timeout_ms;
+    volatile uint32_t pi_rx_ms, pi_rx_epoch;
+    volatile uint8_t pi_rx_valid;
+    uint32_t pi_used_epoch, pi_used_seq, pi_used_ms;
     uint32_t feed_cnt;
     float dt;
         uint8_t debug_flag;
 
     
 } DJIMotorInstance;
+
+uint8_t DJIMotorPIReady(const DJIMotorInstance *motor, uint32_t now);
 
 /**
  * @brief 调用此函数注册一个DJI智能电机,需要传递较多的初始化参数,请在application初始化的时候调用此函数

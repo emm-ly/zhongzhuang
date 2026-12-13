@@ -21,6 +21,7 @@
       "type": "cortex-debug",
       "request": "launch",
       "servertype": "jlink",
+      "preLaunchTask": "build robot",
       "cwd": "${workspaceFolder}",
       "executable": "${workspaceFolder}/build/robot.elf",
       "device": "STM32H723VG",

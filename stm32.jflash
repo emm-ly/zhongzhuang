@@ -3,7 +3,7 @@
 [GENERAL]
   aATEModuleSel[24] = 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
   ConnectMode = 0
-  CurrentFile = "build\Basic_Framework_MC02.hex"
+  CurrentFile = "build\robot.hex"
   DataFileSAddr = 0x00000000
   GUIMode = 0
   HostName = ""

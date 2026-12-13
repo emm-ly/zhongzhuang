@@ -224,11 +224,21 @@ float PIDCalculate(PIDInstance *pid, float measure, float ref)
  * @param angle 输入角度，单位 rad
  * @return 把目标角度折算为需要转动的最小角度
  */
-float WrapPi(float angle)
+float WrapPi(float angle,float n_pi)
 {
-    while (angle > PI)
-        angle -= PI * 2.0f;
-    while (angle < -PI)
-        angle += PI * 2.0f;
+    if(n_pi == PI)
+    {
+        while (angle > PI)
+            angle -= PI * 2.0f;
+        while (angle < -PI)
+            angle += PI * 2.0f;
+    }
+    if(n_pi == PI/2)
+    {
+        while (angle > PI/2)
+            angle -= PI;
+        while (angle < -PI/2)
+            angle += PI;
+    }
     return angle;
 }

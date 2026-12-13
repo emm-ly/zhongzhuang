@@ -400,10 +400,15 @@ void DMMotorSetRef(DMMotorInstance *motor, float ref)
  */
 void DMMotorSetTorque(DMMotorInstance *motor, float torque)
 {
-    DMMotorSetMode(DM_CMD_MOTOR_MODE, motor); // 0xFC
+    /* 0xFC 只在第一次进入力矩模式/模式切换时发一次；
+       之后由 DMMotorTask 每 2ms 发 MIT 帧，电机不会掉使能 */
+    if (motor->control_mode != DM_CONTROL_TORQUE)
+    {
+        DMMotorSetMode(DM_CMD_MOTOR_MODE, motor);   // 0xFC
+        motor->control_mode = DM_CONTROL_TORQUE;
+    }
     motor->torque_ref = torque;
     motor->torque_cmd_ms = DWT_GetTimeline_ms();
-    motor->control_mode = DM_CONTROL_TORQUE;
 }
 
 void DMMotorEnable(DMMotorInstance *motor)

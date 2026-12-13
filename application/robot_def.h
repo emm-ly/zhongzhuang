@@ -41,7 +41,7 @@
 /*                              串级 PID 参数                                 */
 /* ========================================================================== */
 /* 外环：角度误差(rad) -> 目标速度(rad/s)。 */
-#define STEER_ANGLE_PID_KP         80.0f
+#define STEER_ANGLE_PID_KP         85.0f
 #define STEER_ANGLE_PID_KI         0.0f
 #define STEER_ANGLE_PID_KD         0.1f
 #define STEER_ANGLE_PID_MAX_OUT    8.0f   /* rad/s，和目标速度上限一致 */
@@ -49,8 +49,8 @@
 #define STEER_ANGLE_PID_DEADBAND   0.005f  /* rad */
 
 /* 内环：速度误差(rad/s) -> 力矩(Nm)。 */
-#define STEER_SPEED_PID_KP         0.72f
-#define STEER_SPEED_PID_KI         1.5f
+#define STEER_SPEED_PID_KP         0.65f
+#define STEER_SPEED_PID_KI         0.95f
 #define STEER_SPEED_PID_KD         0.0f
 #define STEER_SPEED_PID_MAX_OUT    4.0f    /* Nm */
 #define STEER_SPEED_PID_I_LIMIT    3.0f

@@ -138,5 +138,5 @@ float PIDCalculate(PIDInstance *pid, float measure, float ref);
 /**
  * @brief 折算目标角度到PI
  */
-float WrapPi(float angle);
+float WrapPi(float angle, float n_pi);
 #endif

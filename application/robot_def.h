@@ -14,7 +14,7 @@
 #define CHASSIS_METER_CAN       (&hcan3)    /* ICI 800 W 超电板 */
 
 /* C620 编号 1..4，全部使用 0x200 组控，反馈 ID = 0x200 + 编号。 */
-#define DRIVE_C620_FIRST_ID     1u
+#define DRIVE_CAN_ID     1u
 /* DM 调试助手内设置 ESC_ID = 0x01..0x04、MST_ID = 0x11..0x14。 */
 #define STEER_DM_CAN_ID         0x01u
 #define STEER_DM_MST_ID         0x11u

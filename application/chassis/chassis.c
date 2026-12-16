@@ -209,7 +209,9 @@ void ChassisInit(void)
 
         .controller_param_init_config = {
             .speed_PID = {
-                .Kp = DRIVE_SPEED_KP, .Ki = DRIVE_SPEED_KI, .Kd = 0.0f,
+                .Kp = DRIVE_SPEED_KP, 
+                .Ki = DRIVE_SPEED_KI, 
+                .Kd = 0.0f,
                 .DeadBand = DRIVE_SPEED_DEADBAND,
                 .Improve = PID_ConditionalPI,
                 .IntegralLimit = DRIVE_INTEGRAL_LIMIT_RAW,
@@ -226,10 +228,9 @@ void ChassisInit(void)
         },
         .motor_type = M3508,
     };
-
     DJIMotorInstance *drive[SWERVE_WHEEL_NUM];
     for (unsigned i = 0; i < SWERVE_WHEEL_NUM; ++i) {
-        drive_cfg.can_init_config.tx_id = DRIVE_C620_FIRST_ID + i;
+        drive_cfg.can_init_config.tx_id = DRIVE_CAN_ID + i;
         drive[i] = DJIMotorInit(&drive_cfg);
         if (drive[i] == NULL) return;
         drive[i]->pi_timeout_ms = DRIVE_RX_TIMEOUT_MS;
@@ -398,7 +399,8 @@ void ChassisTask(void)
     }
 
     float current[4];
-    for (unsigned i = 0; i < 4; ++i) current[i] = WheelAngle(i);
+    for (unsigned i = 0; i < 4; ++i) 
+        current[i] = WheelAngle(i);
 
     // 3. 锁定初始角度（第一次上电或急停恢复）
     if (!control_started)
@@ -469,11 +471,12 @@ void ChassisTask(void)
         {
             target_wheel_rad[i]   = theta_all[i];
             /* Wheel linear speed -> this M3508's rotor degrees per second. */
-            float rotor_scale = SWERVE_MAX_SPEED_M_S / POWER_WHEEL_RADIUS_M * RAD_2_DEGREE *
-                                drive_gear_ratio[i];
+            //驱动3508目标速度
+            //    计算实际速度                                  角速度       ->   度         *    减速箱
+            float rotor_scale = SWERVE_MAX_SPEED_M_S / POWER_WHEEL_RADIUS_M * RAD_2_DEGREE * drive_gear_ratio[i];
             float max_speed = 1.414f * rotor_scale;
             target_wheel_speed[i] = fminf(max_speed, fmaxf(-max_speed, speed_all[i] * rotor_scale));
-
+            //4310目标速度
             delta_theta[i] = WrapPi(target_wheel_rad[i] - current[i], PI);     // 计算当前轮子离目标角差多少
 
             // 舵向转到0，全力，垂直不发力

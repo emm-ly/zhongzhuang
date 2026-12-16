@@ -16,7 +16,7 @@
 #define POWER_RB_GEAR_RATIO            20.3175f
 #define POWER_LB_GEAR_RATIO            20.3175f
 #define POWER_C620_A_PER_COUNT         (20.0f / 16384.0f)
-#define POWER_WHEEL_RADIUS_M           0.0769f
+#define POWER_WHEEL_RADIUS_M           0.0769f  // 半径
 #define POWER_STEER_GEAR_RATIO         1.0f   /* 舵向运动学专用，DM反馈轴/舵轮方位 */
 
 #define POWER_LOCAL_LIMIT_W            45.0f
